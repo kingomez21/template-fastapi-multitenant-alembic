@@ -14,10 +14,46 @@ BASE_DIR = Path(__file__).parent.parent
 # Config general
 # ---------------------------------------------------------------------------
 DEV_MODE: bool = os.getenv("DEV_MODE", "0") == "1"
-MASTER_DB_URL_ASYNC: str = os.getenv("MASTER_DB_URL_ASYNC", "postgresql+asyncpg://postgres:postgres@localhost:5000/appname")
-MASTER_DB_URL_SYNC: str = os.getenv("MASTER_DB_URL_SYNC", "postgresql+psycopg2://postgres:postgres@localhost:5000/appname")
-TENANT: str = os.getenv("DEV_TENANT", "acme")  # Solo se usa en DEV_MODE para forzar un tenant fijo
+
+# ---------------------------------------------------------------------------
+# Master DB (MySQL) — configuración global y metadata de tenants
+# ---------------------------------------------------------------------------
+MASTER_DB_URL_ASYNC: str = os.getenv(
+    "MASTER_DB_URL_ASYNC",
+    "mysql+aiomysql://root:root@localhost:3306/master_db",
+)
+MASTER_DB_URL_SYNC: str = os.getenv(
+    "MASTER_DB_URL_SYNC",
+    "mysql+pymysql://root:root@localhost:3306/master_db",
+)
+
+# ---------------------------------------------------------------------------
+# PostgreSQL compartida — para tenants con estrategia SCHEMA
+# ---------------------------------------------------------------------------
+SHARED_DB_URL_ASYNC: str = os.getenv(
+    "SHARED_DB_URL_ASYNC",
+    "postgresql+asyncpg://postgres:postgres@localhost:5432/shared_db",
+)
+SHARED_DB_URL_SYNC: str = os.getenv(
+    "SHARED_DB_URL_SYNC",
+    "postgresql+psycopg2://postgres:postgres@localhost:5432/shared_db",
+)
+
+DEV_TENANT: str = os.getenv("DEV_TENANT", "acme")  # Solo se usa en DEV_MODE para forzar un tenant fijo
 APP_DOMAIN: str = os.getenv("APP_DOMAIN", "localhost")  # Dominio base
+
+# ---------------------------------------------------------------------------
+# Pool de conexiones — Master DB (MySQL)
+# ---------------------------------------------------------------------------
+MASTER_DB_POOL_SIZE: int = int(os.getenv("MASTER_DB_POOL_SIZE", "5"))
+MASTER_DB_MAX_OVERFLOW: int = int(os.getenv("MASTER_DB_MAX_OVERFLOW", "10"))
+MASTER_DB_POOL_RECYCLE: int = int(os.getenv("MASTER_DB_POOL_RECYCLE", "3600"))
+
+# ---------------------------------------------------------------------------
+# Pool de conexiones — Shared DB (PostgreSQL)
+# ---------------------------------------------------------------------------
+SHARED_DB_POOL_SIZE: int = int(os.getenv("SHARED_DB_POOL_SIZE", "10"))
+SHARED_DB_MAX_OVERFLOW: int = int(os.getenv("SHARED_DB_MAX_OVERFLOW", "20"))
 
 # ---------------------------------------------------------------------------
 # Vite manifest helpers

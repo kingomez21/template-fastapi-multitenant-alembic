@@ -1,62 +1,143 @@
+# =============================================================================
+# docker-compose.yml — Entorno local multitenant híbrido
+#
+# Servicios:
+#   mysql_master     → MySQL 8.4     → Master DB (configuración de tenants)
+#   postgres_shared  → PostgreSQL 15 → Shared DB (estrategia SCHEMA)
+#   sqlserver        → SQL Server 2022 → Tenant aislado "acme" (ISOLATED_DB)
+#
+# Uso:
+#   docker compose --env-file .env up -d
+#   docker compose --env-file .env down
+#   docker compose --env-file .env down -v   # elimina también los volúmenes
+# =============================================================================
+
 services:
 
-  master:
-    image: postgres:16-alpine
+  # ---------------------------------------------------------------------------
+  # MySQL 8.4 — Base de datos maestra
+  # Almacena la tabla `tenants` con la metadata de todos los clientes.
+  # Puerto externo: 3306
+  # ---------------------------------------------------------------------------
+  mysql_master:
+    image: mysql:8.4
     container_name: master_db
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
-      POSTGRES_DB: ${POSTGRES_DB:-postgres}
-    ports:
-      - "5000:5432"
-    volumes:
-      - master_data:/var/lib/postgresql/data
-      - ./master/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-  
-  postgres:
-    image: postgres:16-alpine
-    container_name: tenant_1_db
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
-      POSTGRES_DB: ${POSTGRES_DB:-postgres}
-    ports:
-      - "5432:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-
-  mysql:
-    image: mysql:8.4
-    container_name: tenant_2_db
-    restart: unless-stopped
-    environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
-      MYSQL_DATABASE: ${MYSQL_DATABASE:-mysql}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-master_db}
     ports:
       - "3306:3306"
     volumes:
-      - mysql_data:/var/lib/mysql
+      - mysql_master_data:/var/lib/mysql
       - ./mysql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      - multitenant_network
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-p${MYSQL_ROOT_PASSWORD:-root}"]
+      test:
+        - "CMD"
+        - "mysqladmin"
+        - "ping"
+        - "-h"
+        - "localhost"
+        - "-uroot"
+        - "-p${MYSQL_ROOT_PASSWORD:-root}"
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 30s
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL 15 — Base de datos compartida
+  # Los tenants con estrategia SCHEMA obtienen un esquema propio dentro de
+  # esta BD. El aislamiento se logra con SET search_path en cada sesión.
+  # Puerto externo: 5432
+  # ---------------------------------------------------------------------------
+  postgres_shared:
+    image: postgres:15-alpine
+    container_name: shared_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-shared_db}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_shared_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      - multitenant_network
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-shared_db}"
       interval: 5s
       timeout: 5s
       retries: 10
+      start_period: 10s
 
+  # ---------------------------------------------------------------------------
+  # SQL Server 2022 — Base de datos aislada para el tenant "acme"
+  # Un contenedor por cada tenant con estrategia ISOLATED_DB.
+  # El script entrypoint.sh arranca el servidor y ejecuta init.sql para crear
+  # la base de datos "acme" automáticamente.
+  # Puerto externo: 1433
+  #
+  # Requisito de contraseña SQL Server:
+  #   ≥ 8 caracteres, mayúsculas, minúsculas, dígito y carácter especial.
+  #   Valor por defecto: MultiT3nant#2024
+  # ---------------------------------------------------------------------------
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: sqlserver_tenant_acme
+    restart: unless-stopped
+    environment:
+      ACCEPT_EULA: ${ACCEPT_EULA:-Y}
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-MultiT3nant#2024}
+      SA_PASSWORD: ${MSSQL_SA_PASSWORD:-MultiT3nant#2024}
+      MSSQL_PID: Developer
+    ports:
+      - "1433:1433"
+    volumes:
+      - sqlserver_acme_data:/var/opt/mssql
+      - ./sqlserver/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ./sqlserver/entrypoint.sh:/entrypoint.sh:ro
+    entrypoint: ["/bin/bash", "/entrypoint.sh"]
+    networks:
+      - multitenant_network
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - >
+          /opt/mssql-tools18/bin/sqlcmd
+          -S localhost -U sa -P "${MSSQL_SA_PASSWORD:-MultiT3nant#2024}"
+          -Q "SELECT 1" -No 2>/dev/null || exit 1
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 60s
+
+# =============================================================================
+# Volúmenes nombrados (Docker gestiona la ubicación y permisos)
+# Para inspeccionar: docker volume ls | grep multitenant
+# Para borrar:       docker compose --env-file .env down -v
+# =============================================================================
 volumes:
-  master_data:
-  postgres_data:
-  mysql_data:
+  mysql_master_data:
+    name: multitenant_mysql_master
+  postgres_shared_data:
+    name: multitenant_postgres_shared
+  sqlserver_acme_data:
+    name: multitenant_sqlserver_acme
+
+# =============================================================================
+# Red interna — los servicios se comunican por nombre de servicio
+#   mysql_master     → host interno "mysql_master",    puerto 3306
+#   postgres_shared  → host interno "postgres_shared", puerto 5432
+#   sqlserver        → host interno "sqlserver",       puerto 1433
+# =============================================================================
+networks:
+  multitenant_network:
+    name: multitenant_network
+    driver: bridge

@@ -7,9 +7,10 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from config import BASE_DIR, DEV_MODE
+from database.master.engine import dispose_master_engine
 from database.migrate import run_migrations_for_all_tenants
-from database.session import dispose_all_engines
-from web.test import test_app
+from database.tenant.registry import dispose_all_tenant_engines
+from routers.web.test import test_app
 
 logger = logging.getLogger(__name__)
 
@@ -20,13 +21,14 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: corre migraciones para todos los tenants
+    # Startup
     logger.info("Running tenant migrations on startup...")
     run_migrations_for_all_tenants()
     logger.info("Tenant migrations complete.")
     yield
-    # Shutdown: cierra connection pools
-    await dispose_all_engines()
+    # Shutdown: cierra pools de tenants y del master MySQL
+    await dispose_all_tenant_engines()
+    await dispose_master_engine()
 
 
 # ---------------------------------------------------------------------------
@@ -89,5 +91,5 @@ async def health():
 # ---------------------------------------------------------------------------
 app.include_router(test_app)
 
-from api.users import router as users_router  # noqa: E402
+from routers.api.users import router as users_router  # noqa: E402
 app.include_router(users_router)

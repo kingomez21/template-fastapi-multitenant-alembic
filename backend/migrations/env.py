@@ -1,39 +1,44 @@
 """
-Alembic env.py — multitenancy con bases de datos aisladas.
+Alembic env.py — multitenancy híbrido (schema + isolated_db).
 
 Comportamiento según el comando:
-  - `alembic revision --autogenerate`  → conecta solo al PRIMER tenant para
-    inspeccionar el esquema actual (todos comparten el mismo esquema).
-  - `alembic upgrade head` / programático desde FastAPI → aplica las
-    migraciones a TODOS los tenants en secuencia.
+
+  alembic revision --autogenerate
+    → Conecta al primer tenant activo para introspección.
+      Todos los tenants comparten el mismo esquema de tablas.
+
+  alembic upgrade head  (o llamada programática desde FastAPI)
+    → Aplica migraciones a TODOS los tenants.
+      - SCHEMA:      usa la BD PostgreSQL compartida, establece search_path al
+                     esquema del tenant y guarda alembic_version en ese esquema.
+      - ISOLATED_DB: conecta a la BD dedicada del tenant y corre migraciones
+                     en su schema público.
 """
 
 import sys
 from logging.config import fileConfig
 from pathlib import Path
 
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import engine_from_config, pool, text
 from alembic import context
 
-# Asegura que `backend/` esté en el path para importar módulos propios.
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 # Importa la metadata con todos los modelos y el registry de tenants.
-from database.base import Base  # noqa: E402
-import database.models  # noqa: E402, F401  – registra los modelos en Base
-from database.register import TENANTS  # noqa: E402
+from database.tenant.base import TenantBase  # noqa: E402
+import database.tenant.models  # noqa: E402, F401  — registra los modelos en TenantBase
+from database.register import TENANTS, TenantStrategy  # noqa: E402
 
-# Config de Alembic (lee alembic.ini)
 config = context.config
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-target_metadata = Base.metadata
+target_metadata = TenantBase.metadata
 
 
 # ---------------------------------------------------------------------------
-# Detecta si estamos en un comando `revision` (autogenerate)
+# Helpers
 # ---------------------------------------------------------------------------
 
 def _is_revision_command() -> bool:
@@ -44,18 +49,24 @@ def _is_revision_command() -> bool:
     cmd = getattr(cmd_opts, "cmd", None)
     if cmd is None:
         return False
-    name = getattr(cmd, "__name__", "") or ""
-    return name == "revision"
+    return getattr(cmd, "__name__", "") == "revision"
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+def _run_migrations_for_tenant(tenant) -> None:
+    """
+    Aplica migraciones pendientes a un tenant concreto.
 
-def _run_migrations_for_url(sync_url: str) -> None:
-    """Aplica migraciones pendientes a una sola base de datos."""
-    config.set_main_option("sqlalchemy.url", sync_url)
+    Estrategia SCHEMA:
+      1. Conecta a la BD PostgreSQL compartida (tenant.sync_url).
+      2. Establece search_path al esquema del tenant.
+      3. Usa version_table_schema para almacenar alembic_version en ese esquema.
 
+    Estrategia ISOLATED_DB:
+      1. Conecta a la BD dedicada del tenant (tenant.sync_url).
+      2. Corre migraciones normales en el schema público.
+    """
+    # ConfigParser usa % para interpolación; escapar % → %% para evitar errores.
+    config.set_main_option("sqlalchemy.url", tenant.sync_url.replace("%", "%%"))
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
@@ -63,17 +74,33 @@ def _run_migrations_for_url(sync_url: str) -> None:
     )
 
     with connectable.connect() as connection:
-        context.configure(
-            connection=connection,
-            target_metadata=target_metadata,
-            compare_type=True,
-        )
+        if tenant.strategy == TenantStrategy.SCHEMA:
+            connection.execute(
+                text(f'SET search_path TO "{tenant.schema_name}", public')
+            )
+            connection.commit()
+            context.configure(
+                connection=connection,
+                target_metadata=target_metadata,
+                compare_type=True,
+                include_schemas=True,
+                version_table_schema=tenant.schema_name,
+            )
+        else:
+            context.configure(
+                connection=connection,
+                target_metadata=target_metadata,
+                compare_type=True,
+                include_schemas=False,
+                version_table_schema=None,
+            )
+
         with context.begin_transaction():
             context.run_migrations()
 
 
 # ---------------------------------------------------------------------------
-# Offline mode (genera SQL, no conecta)
+# Offline mode (genera SQL sin conectar)
 # ---------------------------------------------------------------------------
 
 def run_migrations_offline() -> None:
@@ -93,23 +120,26 @@ def run_migrations_offline() -> None:
 # ---------------------------------------------------------------------------
 
 def run_migrations_online() -> None:
+    tenants = list(TENANTS)
+    if not tenants:
+        print("[alembic] No tenants found in master DB — skipping migrations.")
+        return
+
     if _is_revision_command():
-        # Para autogenerate solo necesitamos un tenant representativo
-        # (todos comparten el mismo esquema de tablas).
-        representative = TENANTS[0]
+        representative = tenants[0]
         print(
             f"[alembic] Autogenerate: inspecting schema via tenant "
-            f"'{representative.slug}'"
+            f"'{representative.slug}' (strategy={representative.strategy})"
         )
-        _run_migrations_for_url(representative.sync_url)
+        _run_migrations_for_tenant(representative)
     else:
-        # upgrade / downgrade: aplica a todos los tenants
-        for tenant in TENANTS:
+        for tenant in tenants:
             print(
-                f"[alembic] Migrating tenant '{tenant.slug}' → {tenant.sync_url}"
+                f"[alembic] Migrating tenant '{tenant.slug}' "
+                f"(strategy={tenant.strategy}) → {tenant.sync_url}"
             )
             try:
-                _run_migrations_for_url(tenant.sync_url)
+                _run_migrations_for_tenant(tenant)
             except Exception as exc:
                 print(
                     f"[alembic] ERROR: Migration failed for tenant "

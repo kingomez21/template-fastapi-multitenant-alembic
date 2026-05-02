@@ -8,7 +8,8 @@ Orden de resolución del tenant slug:
   3. (Solo DEV) Variable DEV_TENANT en .env / entorno → valor fijo para desarrollo
 
 Si ninguna fuente provee el slug, devuelve HTTP 400.
-Si el slug no existe en la master DB, devuelve HTTP 404.
+Si el slug no existe, se hace un fallback async al master MySQL.
+Si tampoco existe ahí, devuelve HTTP 404.
 
 Configuración DEV:
   En el archivo .env (o variable de entorno) pon:
@@ -16,30 +17,59 @@ Configuración DEV:
   Con eso todos los requests usarán ese tenant sin necesidad de header ni subdominio.
   En producción (DEV_MODE=0) esta variable se ignora completamente.
 """
+
+import logging
+
 from fastapi import HTTPException, Request
 
-from config import DEV_MODE, APP_DOMAIN, TENANT
-from database.register import Tenant, get_tenant
+from config import APP_DOMAIN, DEV_MODE, DEV_TENANT
+from database.master.engine import get_master_session_factory
+from database.master.repository import get_tenant_by_slug
+from database.register import Tenant, TenantStrategy, cache_tenant, get_tenant
 
-# Slug fijo para desarrollo. Solo se aplica cuando DEV_MODE=1.
-_DEV_TENANT: str = TENANT
+logger = logging.getLogger(__name__)
 
-# Dominio base de la app. Se usa para extraer el subdominio.
-# Ejemplo: si APP_DOMAIN=miapp.com y el host es acme.miapp.com → slug "acme"
+_DEV_TENANT: str = DEV_TENANT
 _APP_DOMAIN: str = APP_DOMAIN
 
 
 def _slug_from_subdomain(host: str) -> str | None:
     """Extrae el subdominio de un host si corresponde al APP_DOMAIN."""
-    # Elimina puerto si lo trae (acme.miapp.com:8000 → acme.miapp.com)
     host = host.split(":")[0]
     if host == _APP_DOMAIN or not host.endswith(f".{_APP_DOMAIN}"):
         return None
-    subdomain = host[: -(len(_APP_DOMAIN) + 1)]  # quita ".dominio.com"
-    # Solo acepta subdominios simples (sin puntos internos)
+    subdomain = host[: -(len(_APP_DOMAIN) + 1)]
     if "." in subdomain or not subdomain:
         return None
     return subdomain
+
+
+async def _lookup_tenant_in_master(slug: str) -> Tenant | None:
+    """
+    Consulta el master MySQL de forma async para obtener un tenant por slug.
+
+    Se invoca como fallback cuando el slug no está en el caché en memoria.
+    Si se encuentra, el tenant se agrega al caché para futuras peticiones.
+    """
+    factory = get_master_session_factory()
+    async with factory() as session:
+        record = await get_tenant_by_slug(session, slug)
+
+    if record is None:
+        return None
+
+    # Convertir TenantRecord → Tenant DTO y agregar al caché
+    tenant = Tenant(
+        slug=record.slug,
+        name=record.name,
+        strategy=TenantStrategy(record.strategy.value),
+        schema_name=record.schema_name,
+        db_async_url=record.db_async_url,
+        db_sync_url=record.db_sync_url,
+    )
+    cache_tenant(tenant)
+    logger.info("Tenant %r loaded from master DB and added to cache", slug)
+    return tenant
 
 
 async def get_current_tenant(request: Request) -> Tenant:
@@ -58,12 +88,8 @@ async def get_current_tenant(request: Request) -> Tenant:
     slug: str | None = None
 
     if DEV_MODE and _DEV_TENANT:
-        # En desarrollo el slug puede sobreescribirse con el header X-Tenant
-        # para probar distintos tenants sin reiniciar. Si no hay header, usa
-        # el valor de DEV_TENANT del entorno.
         slug = request.headers.get("X-Tenant") or _DEV_TENANT
     else:
-        # Producción: subdominio tiene prioridad sobre el header
         host = request.headers.get("host", "")
         slug = _slug_from_subdomain(host) or request.headers.get("X-Tenant")
 
@@ -76,10 +102,18 @@ async def get_current_tenant(request: Request) -> Tenant:
             ),
         )
 
+    # 1. Búsqueda rápida en caché
     try:
         return get_tenant(slug)
     except KeyError:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Tenant '{slug}' no encontrado.",
-        )
+        pass
+
+    # 2. Fallback async al master MySQL (tenant recién creado / caché vacío)
+    tenant = await _lookup_tenant_in_master(slug)
+    if tenant is not None:
+        return tenant
+
+    raise HTTPException(
+        status_code=404,
+        detail=f"Tenant {slug!r} no encontrado o inactivo.",
+    )
